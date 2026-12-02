@@ -1,6 +1,7 @@
 """TaskEngine: validation, registration, lifecycle, worker pool, shutdown."""
 
 import asyncio
+import contextlib
 import itertools
 from collections import Counter
 from enum import StrEnum
@@ -59,17 +60,23 @@ class TaskEngine:
         self._outstanding = 0
         self._idle = asyncio.Event()
         self._idle.set()
+        self._failed = False  # the supervisor exited with an error
 
     # ---------- lifecycle ----------
 
     async def start(self) -> None:
         if self._state is not EngineState.CREATED:
             raise RuntimeError(f"cannot start engine in state {self._state}")
-        # RUNNING before the first await: if the caller is cancelled while waiting
-        # below, shutdown() still finds the supervisor and stops it.
         self._state = EngineState.RUNNING
         self._supervisor = asyncio.create_task(self._supervise(), name="engine-supervisor")
-        await self._workers_ready.wait()
+        try:
+            await self._workers_ready.wait()
+        except asyncio.CancelledError:
+            # A failed __aenter__ never gets its __aexit__: nobody else would stop the
+            # supervisor. Close the engine ourselves before propagating.
+            with contextlib.suppress(Exception):
+                await self.shutdown(graceful=False)
+            raise
 
     async def submit(self, task: Task[Any]) -> None:
         """Accept a task. Waits while the buffer is full (backpressure)."""
@@ -77,6 +84,8 @@ class TaskEngine:
             raise EngineClosedError(f"engine is {self._state}, not accepting tasks")
         if task.id in self._tasks:
             raise DuplicateTaskError(f"task id {task.id!r} already submitted")
+        # Definition fields are writable until now: validate them again.
+        task._validate()
         # PENDING -> QUEUED also guards against re-submitting a used Task object,
         # and freezes the task's definition fields.
         task._transition(TaskStatus.QUEUED)
@@ -102,11 +111,10 @@ class TaskEngine:
         # Not queue.join(): it is woken by task_done() and returns even if a just-woken
         # producer adds an entry before join() resumes. Re-check after every wake-up.
         while self._outstanding:
-            if self._state is EngineState.CLOSED:
-                # Only possible if the supervisor died (internal worker failure):
-                # these tasks will never finish. shutdown() re-raises the cause.
-                raise EngineClosedError(f"engine closed with {self._outstanding} unfinished tasks")
             await self._idle.wait()
+        if self._failed:
+            # The supervisor died and cancelled the unfinished work during cleanup.
+            raise EngineClosedError("engine stopped after an internal failure; see shutdown()")
 
     async def shutdown(self, graceful: bool = True) -> None:
         """Stop the engine and wait until it is CLOSED.
@@ -159,12 +167,17 @@ class TaskEngine:
                 # Graceful: every worker is idle in queue.get(), cancelling is safe.
                 # Immediate: running tasks -> CANCELLED inside execute().
                 self._cancel_workers()
-                await asyncio.wait(self._workers)
-                await self._drain_queue()  # immediate: queued tasks -> CANCELLED
+        except BaseException:
+            self._failed = True  # internal failure (or the loop cancelled us)
+            raise
         finally:
+            # Every exit path, crashes included. The TaskGroup has exited, so no
+            # worker is alive any more: nothing else touches the queue or the tasks.
+            if self._state is EngineState.RUNNING:
+                self._state = EngineState.CLOSING  # reject submit() during cleanup
+            await self._close_out()
             self._state = EngineState.CLOSED
             self._workers_ready.set()  # never leave start() waiting
-            self._idle.set()  # wake join() so it can see CLOSED
 
     async def _drain_gracefully(self) -> None:
         """Wait until everything accepted is executed, or until shutdown is escalated."""
@@ -175,23 +188,35 @@ class TaskEngine:
         finally:
             idle.cancel()
             escalated.cancel()
+            # cancel() only requests it: wait until both helpers have really finished.
+            await asyncio.gather(idle, escalated, return_exceptions=True)
 
     def _cancel_workers(self) -> None:
         for worker in self._workers:
             worker.cancel()
 
-    async def _drain_queue(self) -> None:
+    async def _close_out(self) -> None:
+        """Establish the CLOSED invariant: no accepted task is left non-terminal and
+        no producer is left blocked inside submit(). Workers must be gone already."""
         # Draining frees space, which wakes blocked producers, which put more
         # entries. Keep going until no producer is waiting and the buffer is empty.
         while True:
             while not self._queue.empty():
                 _, _, task = self._queue.get_nowait()
-                task._cancel()
                 self._queue.task_done()
-                self._task_finished(task)
+                if not task.is_terminal:
+                    task._cancel()
             if self._blocked_producers == 0:
-                return
+                break
             await asyncio.sleep(0)
+        # After a worker crash a task can also be stuck outside the queue (RUNNING).
+        for task in self._tasks.values():
+            if not task.is_terminal:
+                task._cancel()
+        # `_idle` is only ever set together with `_outstanding == 0`: join() would
+        # spin without yielding on a set event with work outstanding.
+        self._outstanding = 0
+        self._idle.set()
 
     def _task_finished(self, task: Task[Any]) -> None:
         assert task.is_terminal, f"{task.id} reported finished in state {task.status}"

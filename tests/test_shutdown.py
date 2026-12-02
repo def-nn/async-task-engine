@@ -7,6 +7,7 @@ from task_engine import (
     EngineClosedError,
     EngineState,
     InvalidTransitionError,
+    RetryPolicy,
     Task,
     TaskEngine,
     TaskStatus,
@@ -175,26 +176,105 @@ async def test_cancelled_graceful_shutdown_can_be_escalated() -> None:
     assert engine.unfinished == 0
 
 
-async def test_worker_internal_failure_surfaces_instead_of_hanging() -> None:
+def _assert_closed_invariant(engine: TaskEngine) -> None:
+    """CLOSED: no accepted task is non-terminal, nothing is counted as unfinished."""
+    assert engine.state is EngineState.CLOSED
+    assert all(t.is_terminal for t in engine.tasks()), {t.id: t.status for t in engine.tasks()}
+    assert engine.unfinished == 0
+    assert engine.alive_workers == 0
+
+
+async def test_worker_crash_releases_producers_and_finishes_all_tasks() -> None:
     # An engine bug inside a worker (simulated: the engine's own task API is used to
-    # corrupt a queued task) must fail loudly: join() and shutdown() must not hang,
-    # and the caller of start() must not be cancelled behind its back.
+    # corrupt a queued task) while the buffer is full and a producer is blocked.
     probe = Probe()
     probe.gate.clear()
-    engine = TaskEngine(workers=1, queue_size=3)
+    engine = TaskEngine(workers=1, queue_size=1)
     await engine.start()
     await engine.submit(Task(id="A", operation=probe.op("A", hold=True)))
     await wait_until(lambda: probe.active == 1)
     corrupted = Task(id="B", operation=probe.op("B"))
-    await engine.submit(corrupted)
-    await engine.submit(Task(id="C", operation=probe.op("C")))
+    await engine.submit(corrupted)  # buffer full
+    c_producer = asyncio.create_task(engine.submit(Task(id="C", operation=probe.op("C"))))
+    await settle()
+    d_producer = asyncio.create_task(engine.submit(Task(id="D", operation=probe.op("D"))))
+    await settle()
     corrupted._cancel()  # QUEUED -> CANCELLED behind the engine's back
-    probe.gate.set()
+    probe.gate.set()  # A finishes, the worker takes B (C moves in, D stays blocked), crashes
 
+    await c_producer
+    await d_producer  # released, not left blocked forever
     with pytest.raises(EngineClosedError):
-        await engine.join()
-    assert engine.state is EngineState.CLOSED
+        await engine.join()  # returns promptly and reports the failure
+    _assert_closed_invariant(engine)
+    assert engine.get("C").status is TaskStatus.CANCELLED
+    assert engine.get("D").status is TaskStatus.CANCELLED
     with pytest.raises(ExceptionGroup) as info:
         await engine.shutdown()
     assert info.group_contains(InvalidTransitionError)
-    assert engine.get("C").status is TaskStatus.QUEUED  # never reached a worker
+
+
+async def test_worker_crash_mid_task_keeps_root_cause() -> None:
+    # execute() crashes while its task is not terminal (here: the injected backoff
+    # sleep raises). The real error must surface, not an assertion about bookkeeping,
+    # and the stuck task must still end up terminal.
+    async def broken_sleep(_: float) -> None:
+        raise RuntimeError("broken sleep")
+
+    async def flaky() -> str:
+        raise ConnectionError
+
+    engine = TaskEngine(workers=1, queue_size=1, sleep=broken_sleep)
+    await engine.start()
+    task = Task(id="T", operation=flaky, retry=RetryPolicy(max_retries=1))
+    await engine.submit(task)
+    with pytest.raises(EngineClosedError):
+        await engine.join()
+    _assert_closed_invariant(engine)
+    assert task.status is TaskStatus.CANCELLED
+    with pytest.raises(ExceptionGroup) as info:
+        await engine.shutdown()
+    assert info.group_contains(RuntimeError, match="broken sleep")
+    assert not info.group_contains(AssertionError)
+
+
+async def test_start_cancelled_closes_engine() -> None:
+    # A cancelled __aenter__ never gets its __aexit__: the engine must close itself.
+    engine = TaskEngine(workers=2, queue_size=1)
+
+    async def client() -> None:
+        async with engine:
+            await asyncio.Event().wait()
+
+    job = asyncio.create_task(client())
+    await asyncio.sleep(0)  # client is now inside start(), waiting for the workers
+    assert engine.state is EngineState.RUNNING
+    job.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await job
+    _assert_closed_invariant(engine)
+
+
+async def test_graceful_shutdown_leaves_no_helper_tasks_behind() -> None:
+    # White-box: right after the graceful phase (when the workers get cancelled),
+    # its helper tasks must already be finished, not merely asked to cancel.
+    # Checking after shutdown() returns would prove nothing: by then a cancelled
+    # helper has had enough ticks to finish anyway.
+    probe = Probe()
+    engine = TaskEngine(workers=2, queue_size=2)
+    await engine.start()
+    await engine.submit(Task(id="A", operation=probe.op("A")))
+
+    leftovers: list[set[asyncio.Task[object]]] = []
+    cancel_workers = engine._cancel_workers
+
+    def spy() -> None:
+        expected = {asyncio.current_task(), engine._supervisor, *engine._workers, test_task}
+        leftovers.append({t for t in asyncio.all_tasks() if not t.done()} - expected)
+        cancel_workers()
+
+    test_task = asyncio.current_task()
+    engine._cancel_workers = spy  # type: ignore[method-assign]
+    await engine.shutdown(graceful=True)
+    _assert_closed_invariant(engine)
+    assert leftovers == [set()]

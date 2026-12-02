@@ -43,7 +43,13 @@ class Task[T]:
     def __post_init__(self) -> None:
         if not self.name:
             self.name = self.id
-        if self.timeout is not None and self.timeout <= 0:
+        self._validate()
+
+    def _validate(self) -> None:
+        """Called on construction and again by the engine on submit(): definition
+        fields stay writable until then."""
+        # `not (x > 0)` instead of `x <= 0`: also rejects NaN.
+        if self.timeout is not None and not self.timeout > 0:
             raise ValueError("timeout must be > 0 or None")
 
     def __setattr__(self, name: str, value: Any) -> None:

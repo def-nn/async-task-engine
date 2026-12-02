@@ -22,7 +22,8 @@ class RetryPolicy:
     def __post_init__(self) -> None:
         if self.max_retries < 0:
             raise ValueError("max_retries must be >= 0")
-        if self.base_delay < 0 or self.max_delay < 0:
+        # `not (x >= 0)` instead of `x < 0`: also rejects NaN.
+        if not (self.base_delay >= 0 and self.max_delay >= 0):
             raise ValueError("delays must be >= 0")
         if self.base_delay > self.max_delay:
             raise ValueError("base_delay must be <= max_delay")

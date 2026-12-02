@@ -1,4 +1,5 @@
 import asyncio
+import math
 
 import pytest
 from helpers import no_jitter, raising, wait_until
@@ -35,7 +36,13 @@ def test_default_policy_does_not_retry() -> None:
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{"max_retries": -1}, {"base_delay": -0.1}, {"base_delay": 5.0, "max_delay": 1.0}],
+    [
+        {"max_retries": -1},
+        {"base_delay": -0.1},
+        {"base_delay": 5.0, "max_delay": 1.0},
+        {"base_delay": math.nan},
+        {"max_delay": math.nan},
+    ],
 )
 def test_policy_validation(kwargs: dict[str, float]) -> None:
     with pytest.raises(ValueError):

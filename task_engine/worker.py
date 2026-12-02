@@ -106,4 +106,8 @@ async def worker_loop(
         finally:
             metrics.exit()
             queue.task_done()
-            on_finished(task)
+            # Not terminal only if execute() itself crashed (an engine bug). Don't
+            # report it then: an assertion here would mask the real error. The
+            # supervisor's cleanup cancels such a task.
+            if task.is_terminal:
+                on_finished(task)

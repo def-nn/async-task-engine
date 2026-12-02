@@ -6,7 +6,7 @@ configurable retry policy, graceful/immediate shutdown. DAG scheduling is Stage 
 ```bash
 pip install pytest pytest-asyncio mypy ruff
 python main.py          # demo
-pytest -q               # 93 tests, < 1 s
+pytest -q               # 101 tests, < 1 s
 mypy && ruff check .    # strict typing, lint
 ```
 
@@ -64,9 +64,15 @@ for buffer space. `RETRYING → RUNNING` reflects variant A (the worker sleeps t
   `start()` and `shutdown()` may be called from any asyncio task. `shutdown()` only signals
   the supervisor and awaits it under `asyncio.shield`: cancelling the caller does not leave
   the engine stuck in `CLOSING`; a repeated `shutdown()` waits for the same shutdown, and
-  `shutdown(graceful=False)` escalates a graceful one in progress. An unexpected engine bug
-  inside a worker closes the engine: `join()` raises `EngineClosedError` instead of
-  hanging, `shutdown()` re-raises the `ExceptionGroup`.
+  `shutdown(graceful=False)` escalates a graceful one in progress. If `start()` itself is
+  cancelled (a failed `__aenter__` gets no `__aexit__`), the engine closes itself.
+- **`CLOSED` invariant: no accepted task is non-terminal, no producer is blocked in
+  `submit()`.** The supervisor establishes it in a `finally`, after the TaskGroup has
+  exited, so it holds on every exit path, including an unexpected engine bug inside a
+  worker. In that case leftover tasks are `CANCELLED`, `join()` raises `EngineClosedError`
+  and `shutdown()` re-raises the `ExceptionGroup` with the real cause.
+- **Task definitions are validated on construction and again on `submit()`**, because
+  definition fields stay writable until then. `NaN` timeouts/delays are rejected.
 
 ## Retry: variant A vs variant B
 

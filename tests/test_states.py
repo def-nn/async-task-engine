@@ -1,3 +1,5 @@
+import math
+
 import pytest
 
 from task_engine import InvalidTransitionError, Task, TaskEngine, TaskStatus
@@ -78,9 +80,20 @@ def test_bookkeeping_on_transitions() -> None:
     assert task.finished_at is not None and task.duration is not None
 
 
-def test_invalid_timeout_rejected() -> None:
+@pytest.mark.parametrize("timeout", [0, -1, math.nan])
+def test_invalid_timeout_rejected(timeout: float) -> None:
     with pytest.raises(ValueError):
-        Task(operation=_noop, timeout=0)
+        Task(operation=_noop, timeout=timeout)
+
+
+async def test_task_definition_revalidated_on_submit() -> None:
+    task = Task(id="t", operation=_noop, timeout=10)
+    task.timeout = -5  # still allowed: the definition is writable until submit()
+    async with TaskEngine(workers=1, queue_size=1) as engine:
+        with pytest.raises(ValueError):
+            await engine.submit(task)
+        assert task.status is S.PENDING  # rejected before it was accepted
+        assert engine.tasks() == []
 
 
 async def test_external_mutation_cannot_corrupt_engine() -> None:

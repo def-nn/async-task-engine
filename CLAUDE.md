@@ -9,8 +9,10 @@ Async Task Execution Engine — майбутнє ядро власного AI Ag
 ## Стан
 
 - **Етап I (core) — готовий:** модель задачі, state machine, worker pool, bounded priority
-  queue, `RetryPolicy`, graceful/immediate shutdown. 93 тести.
-  Виправлено за рев'ю: C01, C02, M01, M03 (supervisor). Відкрито: M02, m01–m03, S01–S02.
+  queue, `RetryPolicy`, graceful/immediate shutdown. 101 тест.
+  Виправлено за двома рев'ю: C01, C02, M01, M03, M04, M05, m03, m04, m05.
+  Свідомо відкладено: M02 (bounded admission), result retention, m01 (monotonic), m02,
+  delayed retry queue, starvation prevention, S01–S02.
 - **Етап II (DAG / Scheduler) — наступний.** Чекає проміжного code review Етапу I.
 - Відповіді на 5 архітектурних питань (`docs/day4-spec.md`, §14) — разом з Етапом II.
 
@@ -57,6 +59,12 @@ python main.py            # демо
   `shutdown()` лише сигналізує їй і чекає під `asyncio.shield`: скасування того, хто викликав,
   не зупиняє shutdown; повторний виклик чекає той самий shutdown, `graceful=False` — ескалює.
   `start()`/`shutdown()` можна викликати з різних задач. Основний інтерфейс — `async with`.
+  Скасований `start()` сам закриває engine (`__aexit__` після невдалого `__aenter__` не буде).
+- Інваріант `CLOSED`: жодної нетермінальної прийнятої задачі, жодного заблокованого
+  producer. Встановлюється в `finally` supervisor (`_close_out`) після виходу з TaskGroup —
+  на будь-якому шляху, зокрема після падіння worker. `_idle` ставиться лише разом з
+  `_outstanding == 0`, інакше `join()` крутиться без yield.
+- Definition Task валідується при створенні й повторно в `submit()`.
 - Окремого `storage.py` немає: сховище — `dict` в engine, доки не з'явиться друга реалізація.
 
 ## Правила для тестів
