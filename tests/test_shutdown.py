@@ -3,7 +3,14 @@ import asyncio
 import pytest
 from helpers import Probe, settle, wait_until
 
-from task_engine import EngineClosedError, EngineState, Task, TaskEngine, TaskStatus
+from task_engine import (
+    EngineClosedError,
+    EngineState,
+    InvalidTransitionError,
+    Task,
+    TaskEngine,
+    TaskStatus,
+)
 
 
 async def _loaded_engine(probe: Probe) -> tuple[TaskEngine, asyncio.Task[None]]:
@@ -118,3 +125,76 @@ async def test_graceful_shutdown_with_instant_operations_and_blocked_producer() 
         "B": TaskStatus.SUCCESS,
         "C": TaskStatus.SUCCESS,
     }
+
+
+async def _cancel_and_wait(job: asyncio.Task[None]) -> None:
+    job.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await job
+
+
+async def test_shutdown_cancelled_mid_execution() -> None:
+    # The caller of shutdown() is cancelled while it waits for accepted work.
+    probe = Probe()
+    engine, blocked = await _loaded_engine(probe)
+    shutting_down = asyncio.create_task(engine.shutdown(graceful=True))
+    await settle()
+    await _cancel_and_wait(shutting_down)
+
+    # The shutdown itself goes on: intake stays closed, accepted work keeps running.
+    assert engine.state is EngineState.CLOSING
+    assert engine.alive_workers == 1
+    with pytest.raises(EngineClosedError):
+        await engine.submit(Task(id="late", operation=probe.op("late")))
+
+    probe.gate.set()
+    await engine.shutdown(graceful=True)  # waits for the same shutdown, no RuntimeError
+    await blocked
+    assert probe.started == ["A", "B", "C"]
+    assert all(t.status is TaskStatus.SUCCESS for t in engine.tasks())
+    assert engine.state is EngineState.CLOSED
+    assert engine.alive_workers == 0
+
+
+async def test_cancelled_graceful_shutdown_can_be_escalated() -> None:
+    probe = Probe()
+    engine, blocked = await _loaded_engine(probe)  # A holds the gate, which never opens
+    shutting_down = asyncio.create_task(engine.shutdown(graceful=True))
+    await settle()
+    await _cancel_and_wait(shutting_down)
+
+    await engine.shutdown(graceful=False)
+    await blocked
+    assert {t.id: t.status for t in engine.tasks()} == {
+        "A": TaskStatus.CANCELLED,
+        "B": TaskStatus.CANCELLED,
+        "C": TaskStatus.CANCELLED,
+    }
+    assert engine.state is EngineState.CLOSED
+    assert engine.alive_workers == 0
+    assert engine.unfinished == 0
+
+
+async def test_worker_internal_failure_surfaces_instead_of_hanging() -> None:
+    # An engine bug inside a worker (simulated: the engine's own task API is used to
+    # corrupt a queued task) must fail loudly: join() and shutdown() must not hang,
+    # and the caller of start() must not be cancelled behind its back.
+    probe = Probe()
+    probe.gate.clear()
+    engine = TaskEngine(workers=1, queue_size=3)
+    await engine.start()
+    await engine.submit(Task(id="A", operation=probe.op("A", hold=True)))
+    await wait_until(lambda: probe.active == 1)
+    corrupted = Task(id="B", operation=probe.op("B"))
+    await engine.submit(corrupted)
+    await engine.submit(Task(id="C", operation=probe.op("C")))
+    corrupted._cancel()  # QUEUED -> CANCELLED behind the engine's back
+    probe.gate.set()
+
+    with pytest.raises(EngineClosedError):
+        await engine.join()
+    assert engine.state is EngineState.CLOSED
+    with pytest.raises(ExceptionGroup) as info:
+        await engine.shutdown()
+    assert info.group_contains(InvalidTransitionError)
+    assert engine.get("C").status is TaskStatus.QUEUED  # never reached a worker

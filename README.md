@@ -6,7 +6,7 @@ configurable retry policy, graceful/immediate shutdown. DAG scheduling is Stage 
 ```bash
 pip install pytest pytest-asyncio mypy ruff
 python main.py          # demo
-pytest -q               # 87 tests, < 1 s
+pytest -q               # 93 tests, < 1 s
 mypy && ruff check .    # strict typing, lint
 ```
 
@@ -50,12 +50,23 @@ for buffer space. `RETRYING → RUNNING` reflects variant A (the worker sleeps t
 - **`join()` uses the engine's own counter of unfinished tasks, not `queue.join()`.**
   `queue.join()` doesn't see tasks whose producer is blocked on a full buffer, and it can
   return in the same tick a woken producer adds a new entry. A regression test covers this.
-- **`CancelledError` raised *by the operation itself*** (it awaited something someone else
-  cancelled) is a business failure → `FAILED`, worker survives. Only real cancellation of
-  the worker (`Task.cancelling() > 0`) → `CANCELLED` and propagates.
-- **Workers live in a `TaskGroup`.** An unexpected engine bug inside a worker cancels the
-  owner and surfaces as an `ExceptionGroup` instead of silently losing a worker.
-  Consequence: `start()` and `shutdown()` must run in the same asyncio task (`async with`).
+- **Each attempt runs in its own child `asyncio.Task`.** Business code never shares the
+  worker's task, so whatever it does to `asyncio.current_task()` (even `cancel()` on it)
+  only affects that attempt → `FAILED`, worker survives. A `CancelledError` that reaches
+  the worker can only be the worker's own cancellation → `CANCELLED` and propagates.
+  (`Task.cancelling()` was not enough: it says a cancel was requested, not by whom.)
+  At most one child task per busy worker, so the task count stays bounded.
+- **The task is read-only for the client after `submit()`.** Runtime state is exposed via
+  read-only properties; definition fields (`id`, `operation`, `priority`, ...) are frozen
+  once the task is `QUEUED`. Lifecycle methods (`_transition`, `_cancel`, ...) are
+  engine-internal.
+- **Workers live in a `TaskGroup` owned by a supervisor task** for the engine's whole life.
+  `start()` and `shutdown()` may be called from any asyncio task. `shutdown()` only signals
+  the supervisor and awaits it under `asyncio.shield`: cancelling the caller does not leave
+  the engine stuck in `CLOSING`; a repeated `shutdown()` waits for the same shutdown, and
+  `shutdown(graceful=False)` escalates a graceful one in progress. An unexpected engine bug
+  inside a worker closes the engine: `join()` raises `EngineClosedError` instead of
+  hanging, `shutdown()` re-raises the `ExceptionGroup`.
 
 ## Retry: variant A vs variant B
 

@@ -9,7 +9,8 @@ Async Task Execution Engine — майбутнє ядро власного AI Ag
 ## Стан
 
 - **Етап I (core) — готовий:** модель задачі, state machine, worker pool, bounded priority
-  queue, `RetryPolicy`, graceful/immediate shutdown. 87 тестів.
+  queue, `RetryPolicy`, graceful/immediate shutdown. 93 тести.
+  Виправлено за рев'ю: C01, C02, M01, M03 (supervisor). Відкрито: M02, m01–m03, S01–S02.
 - **Етап II (DAG / Scheduler) — наступний.** Чекає проміжного code review Етапу I.
 - Відповіді на 5 архітектурних питань (`docs/day4-spec.md`, §14) — разом з Етапом II.
 
@@ -45,10 +46,17 @@ python main.py            # демо
   Причина: `queue.join()` не бачить задач заблокованих producers і може повернутися в той самий
   tick, коли розблокований producer кладе новий запис. Регресійний тест:
   `test_graceful_shutdown_with_instant_operations_and_blocked_producer`.
-- `CancelledError`, що вилетів із самої операції (а не скасування worker), → FAILED, worker живий.
-  Розрізнення через `asyncio.current_task().cancelling()`.
-- Workers живуть у `asyncio.TaskGroup`; `start()` і `shutdown()` мають викликатися з однієї
-  asyncio-задачі. Основний інтерфейс — `async with TaskEngine(...)`.
+- Кожна спроба виконується в окремій дочірній `asyncio.Task` (`worker._run_attempt`).
+  Скасування цієї задачі (зокрема самою операцією) → FAILED, worker живий. `CancelledError`,
+  що дійшов до worker, — це лише скасування самого worker. (Раніше розрізняли через
+  `cancelling()` — не працювало, див. рев'ю Етапу I, C02.)
+- Після `submit()` Task для клієнта read-only: runtime-стан — властивості без setter,
+  поля визначення заморожені з `QUEUED`. Мутатори (`_transition`, `_succeed`, `_fail`,
+  `_retrying`, `_cancel`) — лише для engine/worker.
+- Workers живуть у `asyncio.TaskGroup`, яким усе життя володіє supervisor-задача.
+  `shutdown()` лише сигналізує їй і чекає під `asyncio.shield`: скасування того, хто викликав,
+  не зупиняє shutdown; повторний виклик чекає той самий shutdown, `graceful=False` — ескалює.
+  `start()`/`shutdown()` можна викликати з різних задач. Основний інтерфейс — `async with`.
 - Окремого `storage.py` немає: сховище — `dict` в engine, доки не з'явиться друга реалізація.
 
 ## Правила для тестів

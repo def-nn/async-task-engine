@@ -173,3 +173,50 @@ async def test_join_rechecks_after_wakeup() -> None:
         snapshot = await joiner
         await producer
         assert snapshot == {"first": TaskStatus.SUCCESS, "second": TaskStatus.SUCCESS}
+
+
+async def test_operation_cancels_its_own_task() -> None:
+    async def self_cancel() -> str:
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        await asyncio.sleep(0)
+        return "never"
+
+    async def fine() -> str:
+        return "ok"
+
+    async with TaskEngine(workers=1, queue_size=5) as engine:
+        await engine.submit(Task(id="self-cancel", operation=self_cancel))
+        await engine.submit(Task(id="fine", operation=fine))
+        await engine.join()
+
+        assert engine.get("self-cancel").status is TaskStatus.FAILED
+        assert isinstance(engine.get("self-cancel").error, asyncio.CancelledError)
+        assert engine.get("fine").status is TaskStatus.SUCCESS
+        assert engine.alive_workers == 1
+
+
+async def test_worker_pool_survives_operation_cancellation() -> None:
+    # Every worker runs an operation that cancels "its" asyncio task. If that task
+    # were the worker, the pool would be empty and the remaining work would hang.
+    workers = 3
+
+    async def self_cancel() -> str:
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        await asyncio.sleep(0)
+        return "never"
+
+    probe = Probe()
+    async with TaskEngine(workers=workers, queue_size=10) as engine:
+        for i in range(workers):
+            await engine.submit(Task(id=f"bad-{i}", operation=self_cancel))
+        for i in range(5):
+            await engine.submit(Task(id=f"ok-{i}", operation=probe.op(f"ok-{i}")))
+        await engine.join()
+
+        assert engine.alive_workers == workers
+        assert engine.stats()["success"] == 5
+        assert engine.stats()["failed"] == workers

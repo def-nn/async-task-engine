@@ -28,47 +28,65 @@ class ConcurrencyMetrics:
         self.active -= 1
 
 
-def _cancelled_from_outside() -> bool:
-    """True if *this* asyncio task is being cancelled (shutdown, parent cancel).
-    False if a CancelledError merely escaped from inside the operation."""
-    current = asyncio.current_task()
-    return current is not None and current.cancelling() > 0
+async def _attempt[T](task: Task[T]) -> T:
+    # Runs in its own asyncio.Task, so the timeout and anything the operation does to
+    # `asyncio.current_task()` (cancel(), uncancel(), ...) affect only this attempt.
+    async with asyncio.timeout(task.timeout):
+        return await task.operation()
+
+
+async def _run_attempt[T](task: Task[T]) -> asyncio.Task[T]:
+    """Run one attempt in a child task and return it once it is done.
+
+    The worker never shares its asyncio.Task with business code, so a CancelledError
+    that reaches the worker can only mean the worker itself is being cancelled.
+    """
+    child = asyncio.create_task(_attempt(task), name=f"attempt-{task.id}-{task.attempts}")
+    try:
+        # asyncio.wait() does not forward our cancellation to `child`: we decide.
+        await asyncio.wait({child})
+    except asyncio.CancelledError:
+        child.cancel()
+        # Let the operation run its cleanup. An operation that swallows cancellation
+        # and never finishes would block shutdown: operations must be cooperative.
+        await asyncio.wait({child})
+        raise
+    return child
 
 
 async def execute(task: Task[Any], sleep: Sleep = asyncio.sleep) -> None:
     """Run all attempts of `task`. Business errors end in FAILED and never escape.
-    Only real cancellation of the worker escapes (as CancelledError)."""
+    Only cancellation of the worker escapes (as CancelledError)."""
     policy = task.retry
     while True:
-        task.transition(TaskStatus.RUNNING)
+        task._transition(TaskStatus.RUNNING)
         try:
-            # asyncio.timeout turns only ITS OWN cancellation into TimeoutError;
-            # an external cancel() stays CancelledError.
-            async with asyncio.timeout(task.timeout):
-                result = await task.operation()
+            attempt = await _run_attempt(task)
+        except asyncio.CancelledError:
+            task._cancel()
+            raise
+
+        try:
+            result = attempt.result()  # synchronous: re-raises the attempt's outcome
         except asyncio.CancelledError as exc:
-            if _cancelled_from_outside():
-                task.cancel()
-                raise
-            # The operation raised CancelledError itself (e.g. it awaited a task
-            # someone else cancelled). That's the operation's failure, not ours:
-            # swallowing it keeps the worker alive. Never retried.
-            task.fail(exc)
+            # The attempt's own task was cancelled: by the operation itself or by
+            # something it handed its task to. A business failure, never retried.
+            task._fail(exc)
             return
         except Exception as exc:
             if not policy.should_retry(exc, task.attempts):
-                task.fail(exc)
+                task._fail(exc)
                 return
-            task.transition(TaskStatus.RETRYING)
-            task.error = exc  # last error stays visible while waiting
-            try:
-                await sleep(policy.delay(task.attempts))
-            except asyncio.CancelledError:
-                task.cancel()
-                raise
+            task._retrying(exc)
         else:
-            task.succeed(result)
+            task._succeed(result)
             return
+
+        try:
+            await sleep(policy.delay(task.attempts))
+        except asyncio.CancelledError:
+            task._cancel()
+            raise
 
 
 async def worker_loop(
