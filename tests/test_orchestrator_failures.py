@@ -192,3 +192,70 @@ async def test_owner_index_holds_only_tasks_inside_the_engine() -> None:
             assert await run.wait() is WorkflowStatus.FAILED
             assert run.stats()["skipped"] == 2
             assert orchestrator._owners == {}  # SKIPPED nodes never leave entries behind
+
+
+# ---------- final review: failed engine cleanup, O(1) event handling ----------
+
+
+async def test_engine_cleanup_failure_still_closes_engine_and_orchestrator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from task_engine import TaskEngine
+
+    original = TaskEngine._close_out
+
+    async def broken_close_out(self: TaskEngine) -> None:
+        await original(self)
+        raise RuntimeError("cleanup bug")
+
+    monkeypatch.setattr(TaskEngine, "_close_out", broken_close_out)
+
+    async def broken_sleep(_: float) -> None:
+        raise RuntimeError("broken backoff")
+
+    async def flaky() -> str:
+        raise ConnectionError
+
+    async with asyncio.timeout(DEADLINE):
+        orchestrator = Orchestrator(workers=1, queue_size=1, sleep=broken_sleep)
+        await orchestrator.start()
+        wf = Workflow(id="wf")
+        wf.add_task(Task(id="T", operation=flaky, retry=RetryPolicy(max_retries=1)))
+        run = await orchestrator.submit(wf)
+
+        await orchestrator.engine.wait_closed()  # must not wait forever
+        assert orchestrator.engine.state is EngineState.CLOSED
+        assert orchestrator.engine.failure is not None
+        await wait_until(lambda: orchestrator.state is EngineState.CLOSED)
+        assert run.status is WorkflowStatus.CANCELLED
+        with pytest.raises(ExceptionGroup) as info:
+            await orchestrator.shutdown()
+        assert info.group_contains(EngineStoppedError)
+        assert_closed(orchestrator)
+
+
+async def test_completion_handling_does_not_copy_the_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # run.tasks() copies the whole task dict: calling it per completion turns a
+    # run into O(V^2). The scheduling path must use O(1) lookups only.
+    calls = 0
+    original = WorkflowRun.tasks
+
+    def counting(self: WorkflowRun) -> dict[str, Task[object]]:
+        nonlocal calls
+        calls += 1
+        return original(self)
+
+    monkeypatch.setattr(WorkflowRun, "tasks", counting)
+    probe = Probe()
+    fan = {f"m{i}": {"root"} for i in range(20)}
+    deps: dict[str, set[str]] = {"root": set(), **fan, "sink": set(fan)}
+    wf = Workflow(
+        id="wf", tasks=[Task(id=n, operation=probe.op(n)) for n in deps], dependencies=deps
+    )
+    async with asyncio.timeout(DEADLINE):
+        async with Orchestrator(workers=2, queue_size=2) as orchestrator:
+            run = await orchestrator.submit(wf)
+            assert await run.wait() is WorkflowStatus.SUCCESS
+    assert calls == 0

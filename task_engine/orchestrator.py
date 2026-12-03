@@ -281,7 +281,7 @@ class Orchestrator:
         Idempotent: the owner entry is the proof that the task is still inside the
         engine. A redelivered or unknown event finds none and changes nothing."""
         run = self._runs.get(event.run_id)
-        if run is None or event.task_id not in run.tasks():
+        if run is None or not run.has_task(event.task_id):
             return
         if self._owners.pop(run.task(event.task_id).id, None) is None:
             return

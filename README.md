@@ -10,7 +10,7 @@ Stdlib-only async task engine.
 ```bash
 pip install pytest pytest-asyncio mypy ruff
 python main.py          # demo
-pytest -q               # 175 tests, < 1 s
+pytest -q               # 177 tests, < 1 s
 mypy && ruff check .    # strict typing, lint
 ```
 

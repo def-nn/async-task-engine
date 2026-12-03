@@ -200,10 +200,22 @@ class TaskEngine:
             # worker is alive any more: nothing else touches the queue or the tasks.
             if self._state is EngineState.RUNNING:
                 self._state = EngineState.CLOSING  # reject submit() during cleanup
-            await self._close_out()
-            self._state = EngineState.CLOSED
-            self._closed.set()
-            self._workers_ready.set()  # never leave start() waiting
+            try:
+                await self._close_out()
+            except BaseException as exc:
+                # A failed cleanup is a failure of the engine: keep the first cause
+                # (the crash that led here, if any) and re-raise this one.
+                self._failed = True
+                if self._failure is None:
+                    self._failure = exc
+                raise
+            finally:
+                # Even after a failed cleanup the engine is CLOSED: nothing will ever
+                # run in it again, and wait_closed() / start() must not wait forever.
+                # The invariant may then be incomplete; shutdown() raises the error.
+                self._state = EngineState.CLOSED
+                self._closed.set()
+                self._workers_ready.set()  # never leave start() waiting
 
     async def _drain_gracefully(self) -> None:
         """Wait until everything accepted is executed, or until shutdown is escalated."""

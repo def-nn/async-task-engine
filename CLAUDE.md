@@ -13,9 +13,9 @@ Async Task Execution Engine — майбутнє ядро власного AI Ag
   Виправлено за двома рев'ю: C01, C02, M01, M03, M04, M05, m03, m04, m05.
   Свідомо відкладено: M02 (bounded admission), result retention, m01 (monotonic), m02,
   delayed retry queue, starvation prevention, S01–S02.
-- **Етап II (DAG / Scheduler) — реалізовано, виправлено за рев'ю (C03, M06, M07, m06–m08),
-  чекає фінального рев'ю.** `workflow.py`, `scheduler.py`, `orchestrator.py`, `context.py`;
-  175 тестів. Рішення та обмеження — `README.md`, розділ «Stage II». У Core Engine додано:
+- **Етап II (DAG / Scheduler) — реалізовано, виправлено за рев'ю (C03, M06, M07, m06–m08) і фінальним (2 minor),
+  зараховано.** `workflow.py`, `scheduler.py`, `orchestrator.py`, `context.py`;
+  177 тестів. Рішення та обмеження — `README.md`, розділ «Stage II». У Core Engine додано:
   `SKIPPED`, `Task._skip()`, `Task._freeze()`, хук `on_task_finished`, `wait_closed()`, `failure`.
   Свідомо відкладено: `run.cancel()` (потрібне поштучне скасування в engine), admission
   limit на `orchestrator.submit()`, видалення завершених runs.

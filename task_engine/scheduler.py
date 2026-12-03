@@ -252,6 +252,9 @@ class WorkflowRun:
     def task(self, task_id: str) -> Task[Any]:
         return self._tasks[task_id]
 
+    def has_task(self, task_id: str) -> bool:
+        return task_id in self._tasks
+
     def tasks(self) -> dict[str, Task[Any]]:
         return dict(self._tasks)
 
