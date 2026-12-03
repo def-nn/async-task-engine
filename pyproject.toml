@@ -1,7 +1,7 @@
 [project]
 name = "task-engine"
 version = "0.1.0"
-description = "Async Task Execution Engine — Stage I: core execution"
+description = "Async Task Execution Engine — Stage I core + Stage II DAG orchestration"
 requires-python = ">=3.12"
 dependencies = []
 

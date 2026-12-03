@@ -1,12 +1,16 @@
-# Async Task Execution Engine — Stage I (Core)
+# Async Task Execution Engine
 
-Stdlib-only async task engine: worker pool, bounded priority queue, task state machine,
-configurable retry policy, graceful/immediate shutdown. DAG scheduling is Stage II.
+Stdlib-only async task engine.
+
+- **Stage I (data plane):** worker pool, bounded priority queue, task state machine,
+  configurable retry policy, graceful/immediate shutdown.
+- **Stage II (control plane):** DAG workflows, incremental scheduling, failure propagation,
+  result passing between tasks, workflow lifecycle, orchestrator shutdown.
 
 ```bash
 pip install pytest pytest-asyncio mypy ruff
 python main.py          # demo
-pytest -q               # 101 tests, < 1 s
+pytest -q               # 168 tests, < 1 s
 mypy && ruff check .    # strict typing, lint
 ```
 
@@ -19,6 +23,10 @@ mypy && ruff check .    # strict typing, lint
 | `task_engine/retry.py` | `RetryPolicy`: decides *whether* and *how long* to wait. Executes nothing |
 | `task_engine/worker.py` | `execute()` (attempts, timeout, retry, cancellation) and `worker_loop()` |
 | `task_engine/engine.py` | `TaskEngine`: validation, registry, queue, worker lifecycle, shutdown |
+| `task_engine/workflow.py` | `Workflow` definition, `ContextTask`, validation, compiled `Graph` |
+| `task_engine/context.py` | `ExecutionContext`: a node's read-only view of its dependencies' results |
+| `task_engine/scheduler.py` | `DagState` (Kahn + pruning), `WorkflowRun` (one execution, the handle) |
+| `task_engine/orchestrator.py` | `Orchestrator`: event loop, ready heap, dispatcher, lifecycle |
 
 No separate `storage.py`: the in-memory store is one dict in the engine. It becomes its own
 component when there is a second implementation to swap in (persistence, distributed).
@@ -31,7 +39,9 @@ PENDING ──► QUEUED ──► RUNNING ──► SUCCESS
    │           │        ▼  │
    │           │      RETRYING
    ▼           ▼        ▼
-CANCELLED ◄────┴────────┘        (SUCCESS, FAILED, CANCELLED are terminal)
+CANCELLED ◄────┴────────┘        (SUCCESS, FAILED, CANCELLED, SKIPPED are terminal)
+
+PENDING ──► SKIPPED              (workflow nodes only: a dependency did not succeed)
 ```
 
 `QUEUED` means "accepted by the engine": either in the buffer or its producer is waiting
@@ -90,3 +100,91 @@ A is adequate while backoffs are short relative to task duration. B becomes nece
 backoffs are long (rate limits with `Retry-After` of tens of seconds) or the workers are a
 scarce resource. B also belongs naturally to the Stage II scheduler, which will already own
 "when is a task ready".
+
+## Stage II: DAG workflows
+
+```python
+workflow = Workflow(id="market_research")
+workflow.add_task(Task(id="prices", operation=fetch_prices))
+workflow.add_task(Task(id="news", operation=fetch_news))
+workflow.add_task(ContextTask(id="analysis", operation=analyze), depends_on={"prices", "news"})
+workflow.add_task(ContextTask(id="report", operation=generate_report), depends_on={"analysis"})
+
+async with Orchestrator(workers=3, queue_size=10) as orchestrator:
+    handle = await orchestrator.submit(workflow)
+    await handle.wait()
+    print(handle.status, handle.get_result("report"))
+```
+
+```
+            submit(workflow)
+                  │ validate + freeze, create WorkflowRun
+                  ▼
+   ┌──────── scheduler loop ◄──── events (unbounded, put_nowait) ◄──┐
+   │  DagState: readiness,                                          │
+   │  failure propagation                                           │ engine hook
+   ▼                                                                │
+ ready heap (priority, seq) ──► dispatcher loop ──► TaskEngine ─────┘
+                                (waits for engine capacity)
+```
+
+Workers know nothing about DAGs: a workflow task is an ordinary `Task` to the engine.
+
+### Key decisions
+
+- **Definition vs execution.** `Workflow` is a definition; `orchestrator.submit()` validates
+  and freezes it and returns a `WorkflowRun` (the handle). Every run builds fresh engine
+  `Task` objects, because a `Task` carries runtime state and can run once. The same
+  `Workflow` can be submitted any number of times. `Task` objects passed to `add_task()`
+  are templates: their definition is snapshotted, the object itself never runs.
+- **Validation before anything runs.** Duplicate ids and self-dependencies are rejected in
+  `add_task()`; unknown dependencies, cycles (with the cycle path in the error) and empty
+  workflows in `validate()`, which `submit()` calls. Cycle detection is an iterative DFS,
+  so a long chain does not hit the recursion limit. Disconnected subgraphs, several roots
+  and several leaves are allowed. `depends_on="AB"` is a `TypeError`, not `{"A", "B"}`.
+- **Own incremental Kahn instead of `graphlib`.** `remaining[n]` + reverse index
+  `dependents`: a completion costs O(out-degree), a run O(V + E). `graphlib` has no
+  notion of "this branch failed, prune it", which failure propagation needs.
+- **Namespacing.** Engine task ids are `"{run_id}/{node_id}"`, `run_id` is a uuid hex.
+  Equal local ids in different workflows, or in two runs of one workflow, never collide.
+- **No deadlock at `queue_size=1`.** The engine reports completions through a synchronous
+  hook (`on_task_finished`) that only does `put_nowait` on an unbounded queue, so a worker
+  never waits for the scheduler. The scheduler loop never awaits the engine. Only the
+  dispatcher awaits `engine.submit()`, and the engine always progresses without it.
+- **Priorities among ready tasks** come from a heap in the orchestrator. The dispatcher
+  pops only while the engine has capacity (`workers + queue_size`). Otherwise it would hold
+  a popped task in a blocked `submit()` and let it overtake a more urgent task that becomes
+  ready a moment later.
+- **Failure propagation: all parents must succeed.** A `FAILED` node prunes everything
+  downstream to `SKIPPED` (BFS over the reverse index); independent branches continue.
+  `SKIPPED` tasks carry `DependencyFailedError(dependency, root_cause)` as their `error`.
+  `RETRYING` is not terminal and triggers nothing: the engine reports only terminal tasks.
+  A `CANCELLED` node cancels its downstream (they did not fail, they were stopped).
+- **Results.** `ContextTask` operations receive an `ExecutionContext` with the results of
+  their *direct, declared* dependencies only. Plain zero-argument `Task` operations keep
+  working. The two kinds are distinguished by type, explicitly, not by inspecting the
+  function signature. There is no global results dictionary.
+- **Workflow status precedence:** explicit cancellation (immediate shutdown) →
+  `CANCELLED`; else any `FAILED` task → `FAILED`; else any cancelled task (engine died) →
+  `CANCELLED`; else `SUCCESS`. Per-task statuses keep the details.
+- **Three levels of waiting.** `engine.join()` waits only for tasks the engine has
+  accepted, which excludes nodes still waiting for dependencies. `run.wait()` waits for one
+  run, `orchestrator.join()` for all accepted runs.
+- **Shutdown.** Graceful: reject new workflows, keep scheduling the accepted ones until all
+  are terminal, then close the engine gracefully. Immediate: cancel every node the engine
+  does not own yet, then the engine cancels queued and running tasks and reports them.
+  A graceful shutdown can be escalated. The `CLOSED` invariant now covers runs too: every
+  task and every run is terminal, no internal asyncio task is left. A final sweep
+  establishes it on every exit path, crashes included.
+
+### Known limitations
+
+- **Memory.** The event queue and the ready heap hold at most one entry per node of the
+  accepted runs: bounded by the size of accepted workflows, not by time. But `submit()`
+  has no admission limit yet, and finished runs and engine tasks are never evicted.
+- **No per-run cancellation API.** A run ends `CANCELLED` only through immediate
+  shutdown (or an engine failure). `run.cancel()` needs per-task cancellation in the engine.
+- **Non-cooperative operations** (that swallow cancellation) still block shutdown, as in
+  Stage I.
+- Out of scope for this stage: dynamic DAGs, conditional branches, cyclic agent loops,
+  delayed retry, persistence, distributed execution.

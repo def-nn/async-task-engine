@@ -13,8 +13,12 @@ Async Task Execution Engine — майбутнє ядро власного AI Ag
   Виправлено за двома рев'ю: C01, C02, M01, M03, M04, M05, m03, m04, m05.
   Свідомо відкладено: M02 (bounded admission), result retention, m01 (monotonic), m02,
   delayed retry queue, starvation prevention, S01–S02.
-- **Етап II (DAG / Scheduler) — наступний.** Чекає проміжного code review Етапу I.
-- Відповіді на 5 архітектурних питань (`docs/day4-spec.md`, §14) — разом з Етапом II.
+- **Етап II (DAG / Scheduler) — реалізовано, чекає рев'ю.** `workflow.py`, `scheduler.py`,
+  `orchestrator.py`, `context.py`; 168 тестів. Рішення та обмеження — `README.md`, розділ
+  «Stage II». У Core Engine додано лише `SKIPPED`, `Task._skip()` і хук `on_task_finished`.
+  Свідомо відкладено: `run.cancel()` (потрібне поштучне скасування в engine), admission
+  limit на `orchestrator.submit()`, видалення завершених runs.
+- Відповіді на 5 архітектурних питань (`docs/day4-spec.md`, §14) — ще не написані.
 
 ## Команди
 
@@ -66,6 +70,12 @@ python main.py            # демо
   `_outstanding == 0`, інакше `join()` крутиться без yield.
 - Definition Task валідується при створенні й повторно в `submit()`.
 - Окремого `storage.py` немає: сховище — `dict` в engine, доки не з'явиться друга реалізація.
+- Етап II: `Workflow` — визначення, `WorkflowRun` — окремий запуск зі свіжими `Task`
+  (id в engine: `"{run_id}/{node_id}"`). Worker лише публікує завершення (`put_nowait`),
+  scheduler ніколи не чекає на engine, dispatcher бере з ready-heap лише за наявності
+  місця в engine (`workers + queue_size`) — інакше priority inversion.
+- Фінальний статус workflow: явне скасування → `CANCELLED`; інакше `FAILED`, якщо є FAILED;
+  інакше `CANCELLED`, якщо є скасовані; інакше `SUCCESS`.
 
 ## Правила для тестів
 

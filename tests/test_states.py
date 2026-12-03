@@ -22,6 +22,7 @@ def task_in(status: TaskStatus) -> Task[None]:
         S.SUCCESS: [S.QUEUED, S.RUNNING, S.SUCCESS],
         S.FAILED: [S.QUEUED, S.RUNNING, S.FAILED],
         S.CANCELLED: [S.CANCELLED],
+        S.SKIPPED: [S.SKIPPED],
     }
     task = Task(operation=_noop)
     for step in paths[status]:
@@ -59,7 +60,7 @@ def test_full_transition_matrix(current: TaskStatus, target: TaskStatus) -> None
 
 
 def test_terminal_states() -> None:
-    assert {S.SUCCESS, S.FAILED, S.CANCELLED} == TERMINAL
+    assert {S.SUCCESS, S.FAILED, S.CANCELLED, S.SKIPPED} == TERMINAL
 
 
 def test_status_is_read_only() -> None:

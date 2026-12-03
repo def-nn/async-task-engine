@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import itertools
 from collections import Counter
+from collections.abc import Callable
 from enum import StrEnum
 from typing import Any, Self
 
@@ -27,6 +28,9 @@ class DuplicateTaskError(ValueError):
     pass
 
 
+OnTaskFinished = Callable[[Task[Any]], None]
+
+
 class TaskEngine:
     """
     Lifecycle: start() -> submit()* -> join()? -> shutdown(). Prefer `async with`.
@@ -36,7 +40,18 @@ class TaskEngine:
     cancelled inside shutdown() does not leave the engine half-closed.
     """
 
-    def __init__(self, workers: int, queue_size: int, *, sleep: Sleep = asyncio.sleep) -> None:
+    def __init__(
+        self,
+        workers: int,
+        queue_size: int,
+        *,
+        sleep: Sleep = asyncio.sleep,
+        on_task_finished: OnTaskFinished | None = None,
+    ) -> None:
+        """`on_task_finished` is called once for every accepted task when it becomes
+        terminal, including tasks cancelled during shutdown cleanup. It runs inside a
+        worker's `finally`, so it must be synchronous, fast, and must not raise:
+        publish an event and return (the Stage II orchestrator does exactly that)."""
         if workers < 1:
             raise ValueError("workers must be >= 1")
         if queue_size < 1:
@@ -61,6 +76,7 @@ class TaskEngine:
         self._idle = asyncio.Event()
         self._idle.set()
         self._failed = False  # the supervisor exited with an error
+        self._on_task_finished = on_task_finished
 
     # ---------- lifecycle ----------
 
@@ -206,6 +222,7 @@ class TaskEngine:
                 self._queue.task_done()
                 if not task.is_terminal:
                     task._cancel()
+                    self._notify(task)
             if self._blocked_producers == 0:
                 break
             await asyncio.sleep(0)
@@ -213,6 +230,7 @@ class TaskEngine:
         for task in self._tasks.values():
             if not task.is_terminal:
                 task._cancel()
+                self._notify(task)
         # `_idle` is only ever set together with `_outstanding == 0`: join() would
         # spin without yielding on a set event with work outstanding.
         self._outstanding = 0
@@ -223,6 +241,11 @@ class TaskEngine:
         self._outstanding -= 1
         if self._outstanding == 0:
             self._idle.set()
+        self._notify(task)
+
+    def _notify(self, task: Task[Any]) -> None:
+        if self._on_task_finished is not None:
+            self._on_task_finished(task)
 
     # ---------- read-only views ----------
 

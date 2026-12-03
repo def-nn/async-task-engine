@@ -141,6 +141,11 @@ class Task[T]:
     def _cancel(self) -> None:
         self._transition(TaskStatus.CANCELLED)
 
+    def _skip(self, reason: BaseException) -> None:
+        """Never ran because a dependency did not succeed. `reason` explains which."""
+        self._transition(TaskStatus.SKIPPED)
+        self._error = reason
+
 
 _DEFINITION_FIELDS: frozenset[str] = frozenset(
     f.name for f in fields(Task) if not f.name.startswith("_")

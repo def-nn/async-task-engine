@@ -1,0 +1,298 @@
+"""Orchestrator: the control plane on top of TaskEngine (the data plane).
+
+            submit(workflow)
+                  │ validate + freeze, create WorkflowRun
+                  ▼
+   ┌──────── scheduler loop ◄──── events (unbounded, put_nowait) ◄──┐
+   │  DagState: readiness,                                          │
+   │  failure propagation                                           │ engine hook:
+   ▼                                                                │ on_task_finished
+ ready heap (priority, seq) ──► dispatcher loop ──► TaskEngine ─────┘
+                                (waits for engine capacity)
+
+Why no deadlock with queue_size=1: a worker only *publishes* a completion
+(put_nowait on an unbounded queue) and goes back to the engine queue. The scheduler
+loop never awaits the engine, so it always keeps processing completions. Only the
+dispatcher awaits the engine, and the engine always makes progress without it.
+
+Memory: the event queue and the ready heap hold at most one entry per node of the
+runs currently accepted, so they are bounded by the total size of accepted
+workflows, not by time. There is no admission limit on submit() yet: a client that
+submits without bound grows them without bound.
+"""
+
+import asyncio
+import contextlib
+import heapq
+import itertools
+from typing import Any, Self
+
+from .engine import EngineClosedError, EngineState, TaskEngine
+from .models import Task
+from .scheduler import TaskCompleted, WorkflowRun
+from .states import TaskStatus
+from .worker import Sleep
+from .workflow import Workflow
+
+ReadyEntry = tuple[int, int, WorkflowRun, str]  # (priority, sequence, run, node id)
+
+
+class OrchestratorClosedError(EngineClosedError):
+    pass
+
+
+class Orchestrator:
+    """
+    Lifecycle: start() -> submit()* -> join()? -> shutdown(). Prefer `async with`.
+
+    Three levels of waiting:
+      engine.join()        tasks accepted by the engine (NOT unready DAG nodes)
+      run.wait()           every task of one workflow run
+      orchestrator.join()  every accepted run
+
+    Shutdown:
+      graceful   stop accepting workflows, keep scheduling the accepted ones until
+                 they are all terminal, then close the engine gracefully.
+      immediate  cancel unready/ready nodes, then the engine cancels queued and
+                 running ones. Every run ends CANCELLED.
+    CLOSED invariant: every task of every accepted run is terminal, every run is
+    terminal, no internal asyncio task is left running.
+    """
+
+    def __init__(self, workers: int, queue_size: int, *, sleep: Sleep = asyncio.sleep) -> None:
+        self._engine = TaskEngine(
+            workers=workers,
+            queue_size=queue_size,
+            sleep=sleep,
+            on_task_finished=self._on_engine_task_finished,
+        )
+        # The engine can hold `workers` running + `queue_size` queued tasks. Submitting
+        # only below that keeps the dispatcher from holding a popped task while
+        # blocked, which would let it overtake higher-priority tasks that become
+        # ready later. (submit() may still wait briefly; it never deadlocks.)
+        self._capacity = workers + queue_size
+        self._in_engine = 0  # dispatched, completion not processed yet
+        self._state = EngineState.CREATED
+        self._runs: dict[str, WorkflowRun] = {}
+        self._owners: dict[str, tuple[WorkflowRun, str]] = {}  # engine task id -> node
+        self._events: asyncio.Queue[TaskCompleted] = asyncio.Queue()  # unbounded: see top
+        self._ready: list[ReadyEntry] = []
+        self._sequence = itertools.count()
+        self._wake_dispatcher = asyncio.Event()
+        self._active = 0  # accepted runs that are not terminal yet
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._supervisor: asyncio.Task[None] | None = None
+        self._started = asyncio.Event()
+        self._stop_requested = asyncio.Event()
+        self._immediate = asyncio.Event()
+        self._failed = False
+
+    # ---------- lifecycle ----------
+
+    async def start(self) -> None:
+        if self._state is not EngineState.CREATED:
+            raise RuntimeError(f"cannot start orchestrator in state {self._state}")
+        self._state = EngineState.RUNNING
+        try:
+            await self._engine.start()
+        except BaseException:
+            self._state = EngineState.CLOSED
+            raise
+        self._supervisor = asyncio.create_task(self._supervise(), name="orchestrator-supervisor")
+        try:
+            await self._started.wait()
+        except asyncio.CancelledError:
+            with contextlib.suppress(Exception):
+                await self.shutdown(graceful=False)
+            raise
+
+    async def submit(self, workflow: Workflow) -> WorkflowRun:
+        """Validate, freeze and start a run of `workflow`. Raises
+        WorkflowValidationError before any task runs. The same Workflow may be
+        submitted again: every call creates an independent run."""
+        if self._state is not EngineState.RUNNING:
+            raise OrchestratorClosedError(f"orchestrator is {self._state}, not accepting workflows")
+        graph = workflow._freeze()
+        run = WorkflowRun(graph, workflow_id=workflow.id, workflow_name=workflow.name)
+        self._runs[run.run_id] = run
+        for node, task in run.tasks().items():
+            self._owners[task.id] = (run, node)
+        self._active += 1
+        self._idle.clear()
+        self._push_ready(run, run._start())
+        return run
+
+    async def join(self) -> None:
+        """Wait until every accepted run is terminal."""
+        while self._active:
+            await self._idle.wait()
+        if self._failed:
+            raise OrchestratorClosedError("orchestrator stopped after an internal failure")
+
+    async def shutdown(self, graceful: bool = True) -> None:
+        """Same contract as TaskEngine.shutdown(): idempotent, escalatable with
+        graceful=False, safe to cancel the caller (the shutdown keeps running)."""
+        if self._state is EngineState.CREATED:
+            self._state = EngineState.CLOSED
+            return
+        if self._supervisor is None:
+            return
+        if self._state is EngineState.RUNNING:
+            self._state = EngineState.CLOSING
+        if not graceful:
+            self._immediate.set()
+        self._stop_requested.set()
+        await asyncio.shield(self._supervisor)
+
+    async def __aenter__(self) -> Self:
+        await self.start()
+        return self
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+        await self.shutdown(graceful=exc_type is None)
+
+    # ---------- supervisor ----------
+
+    async def _supervise(self) -> None:
+        try:
+            async with asyncio.TaskGroup() as group:
+                scheduler = group.create_task(self._schedule_loop(), name="dag-scheduler")
+                dispatcher = group.create_task(self._dispatch_loop(), name="dag-dispatcher")
+                self._started.set()
+                await self._stop_requested.wait()
+                if not self._immediate.is_set():
+                    await self._drain_gracefully()
+                # No more submissions to the engine from here on.
+                dispatcher.cancel()
+                immediate = self._immediate.is_set()
+                if immediate:
+                    for run in self._active_runs():
+                        run._cancel_pending()
+                        self._maybe_finish(run)
+                    self._ready.clear()
+                # Immediate: the engine cancels queued/running tasks and reports each
+                # through the hook. Graceful: everything is terminal already.
+                await self._engine.shutdown(graceful=not immediate)
+                scheduler.cancel()
+        except BaseException:
+            self._failed = True
+            raise
+        finally:
+            await self._close_out()
+            self._state = EngineState.CLOSED
+            self._started.set()
+
+    async def _drain_gracefully(self) -> None:
+        idle = asyncio.create_task(self.join())
+        escalated = asyncio.create_task(self._immediate.wait())
+        try:
+            await asyncio.wait({idle, escalated}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            idle.cancel()
+            escalated.cancel()
+            await asyncio.gather(idle, escalated, return_exceptions=True)
+
+    async def _close_out(self) -> None:
+        """Establish the CLOSED invariant on every exit path, crashes included.
+        The scheduler and dispatcher loops are gone at this point."""
+        if self._state is EngineState.RUNNING:
+            self._state = EngineState.CLOSING
+        # Normally a no-op (already closed). After an internal failure this stops the
+        # engine and makes it report everything it cancels.
+        with contextlib.suppress(Exception):
+            await self._engine.shutdown(graceful=False)
+        while not self._events.empty():  # completions the scheduler loop never saw
+            self._handle(self._events.get_nowait())
+        self._ready.clear()
+        for run in self._active_runs():
+            run._cancel_leftovers()
+            self._maybe_finish(run)
+        self._active = 0
+        self._idle.set()
+
+    # ---------- control-plane loops ----------
+
+    def _on_engine_task_finished(self, task: Task[Any]) -> None:
+        """Engine hook, called inside a worker's `finally`: publish and return.
+        Never blocks, never awaits, cannot fail (unbounded queue)."""
+        owner = self._owners.get(task.id)
+        if owner is None:
+            return
+        run, node = owner
+        self._events.put_nowait(
+            TaskCompleted(
+                task_id=node, workflow_id=run.workflow_id, run_id=run.run_id, status=task.status
+            )
+        )
+
+    async def _schedule_loop(self) -> None:
+        while True:
+            self._handle(await self._events.get())
+
+    def _handle(self, event: TaskCompleted) -> None:
+        """Synchronous: a completion is applied atomically, and every node it
+        releases is in the ready heap before the dispatcher runs again."""
+        self._in_engine -= 1
+        self._wake_dispatcher.set()
+        run = self._runs[event.run_id]
+        del self._owners[run.task(event.task_id).id]
+        self._push_ready(run, run._node_finished(event.task_id))
+        self._maybe_finish(run)
+
+    async def _dispatch_loop(self) -> None:
+        while True:
+            while not self._ready or self._in_engine >= self._capacity:
+                self._wake_dispatcher.clear()
+                await self._wake_dispatcher.wait()
+            _, _, run, node = heapq.heappop(self._ready)
+            task = run.task(node)
+            if task.status is not TaskStatus.PENDING:  # cancelled while it waited
+                continue
+            self._in_engine += 1
+            try:
+                await self._engine.submit(task)
+            except EngineClosedError:
+                # The engine closed under us (internal failure). The task is still
+                # PENDING; the supervisor's cleanup cancels it.
+                self._in_engine -= 1
+                raise
+
+    def _push_ready(self, run: WorkflowRun, nodes: list[str]) -> None:
+        for node in nodes:
+            heapq.heappush(self._ready, (run.task(node).priority, next(self._sequence), run, node))
+        if nodes:
+            self._wake_dispatcher.set()
+
+    def _maybe_finish(self, run: WorkflowRun) -> None:
+        if not run._all_finished or run.done:
+            return
+        run._finalize()
+        self._active -= 1
+        if self._active == 0:
+            self._idle.set()
+
+    def _active_runs(self) -> list[WorkflowRun]:
+        return [r for r in self._runs.values() if not r.done]
+
+    # ---------- read-only views ----------
+
+    @property
+    def state(self) -> EngineState:
+        return self._state
+
+    @property
+    def engine(self) -> TaskEngine:
+        """For inspection (stats, peak concurrency). Submitting to it directly
+        bypasses the orchestrator and is not supported."""
+        return self._engine
+
+    @property
+    def active_workflows(self) -> int:
+        return self._active
+
+    def runs(self) -> list[WorkflowRun]:
+        return list(self._runs.values())
+
+    def get_run(self, run_id: str) -> WorkflowRun:
+        return self._runs[run_id]
