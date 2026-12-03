@@ -139,6 +139,9 @@ class WorkflowRun:
                 timeout=spec.timeout,
                 retry=spec.retry,
             )
+            # The run indexes these tasks by id from now on: freeze the definition
+            # now, not only when the engine accepts the task (it may stay PENDING long).
+            self._tasks[node]._freeze()
 
     # ---------- driven by the orchestrator ----------
 
@@ -178,12 +181,15 @@ class WorkflowRun:
                 task._cancel()
                 self._node_finished(node)
 
-    def _cancel_leftovers(self) -> None:
-        """Last-resort sweep for the CLOSED invariant: nothing stays non-terminal."""
-        for node, task in self._tasks.items():
+    def _abort(self) -> None:
+        """Failure-safe cleanup for the CLOSED invariant. Deliberately bypasses the
+        scheduling path (DagState, propagation, _node_finished), which may be what
+        failed: it only moves tasks to a terminal state and sets the final status."""
+        for task in self._tasks.values():
             if not task.is_terminal:
                 task._cancel()
-            self._node_finished(node)
+        self._unfinished = 0
+        self._finalize()
 
     def _mark_finished(self, node: str) -> None:
         self._finished.add(node)

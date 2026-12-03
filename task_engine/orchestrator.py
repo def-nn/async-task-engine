@@ -41,6 +41,10 @@ class OrchestratorClosedError(EngineClosedError):
     pass
 
 
+class EngineStoppedError(RuntimeError):
+    """The engine closed while the orchestrator still needed it."""
+
+
 class Orchestrator:
     """
     Lifecycle: start() -> submit()* -> join()? -> shutdown(). Prefer `async with`.
@@ -74,7 +78,8 @@ class Orchestrator:
         self._in_engine = 0  # dispatched, completion not processed yet
         self._state = EngineState.CREATED
         self._runs: dict[str, WorkflowRun] = {}
-        self._owners: dict[str, tuple[WorkflowRun, str]] = {}  # engine task id -> node
+        # Engine task id -> node, only for tasks currently inside the engine.
+        self._owners: dict[str, tuple[WorkflowRun, str]] = {}
         self._events: asyncio.Queue[TaskCompleted] = asyncio.Queue()  # unbounded: see top
         self._ready: list[ReadyEntry] = []
         self._sequence = itertools.count()
@@ -116,8 +121,6 @@ class Orchestrator:
         graph = workflow._freeze()
         run = WorkflowRun(graph, workflow_id=workflow.id, workflow_name=workflow.name)
         self._runs[run.run_id] = run
-        for node, task in run.tasks().items():
-            self._owners[task.id] = (run, node)
         self._active += 1
         self._idle.clear()
         self._push_ready(run, run._start())
@@ -159,6 +162,9 @@ class Orchestrator:
             async with asyncio.TaskGroup() as group:
                 scheduler = group.create_task(self._schedule_loop(), name="dag-scheduler")
                 dispatcher = group.create_task(self._dispatch_loop(), name="dag-dispatcher")
+                # The engine's supervisor is not in this TaskGroup: its death would not
+                # reach us. The monitor turns it into a failure of this group.
+                group.create_task(self._watch_engine(), name="engine-monitor")
                 self._started.set()
                 await self._stop_requested.wait()
                 if not self._immediate.is_set():
@@ -175,13 +181,20 @@ class Orchestrator:
                 # through the hook. Graceful: everything is terminal already.
                 await self._engine.shutdown(graceful=not immediate)
                 scheduler.cancel()
+                # Normal path: apply the completions the engine reported while closing
+                # (immediate shutdown) with the regular scheduling logic. The scheduler
+                # loop cannot interleave: no await between cancel() and this loop.
+                while not self._events.empty():
+                    self._handle(self._events.get_nowait())
         except BaseException:
             self._failed = True
             raise
         finally:
-            await self._close_out()
-            self._state = EngineState.CLOSED
-            self._started.set()
+            try:
+                await self._close_out()
+            finally:
+                self._state = EngineState.CLOSED
+                self._started.set()
 
     async def _drain_gracefully(self) -> None:
         idle = asyncio.create_task(self.join())
@@ -195,21 +208,52 @@ class Orchestrator:
 
     async def _close_out(self) -> None:
         """Establish the CLOSED invariant on every exit path, crashes included.
-        The scheduler and dispatcher loops are gone at this point."""
+
+        Failure-safe on purpose: it does not schedule. No _handle(), no DagState, no
+        propagation: any of them may be what crashed. It stops the engine, drops
+        unapplied completions and moves every remaining task to a terminal state.
+        Each run is aborted independently; errors are collected, not short-circuited.
+        """
         if self._state is EngineState.RUNNING:
             self._state = EngineState.CLOSING
         # Normally a no-op (already closed). After an internal failure this stops the
-        # engine and makes it report everything it cancels.
+        # engine; its own error is reported by the monitor / the failing shutdown.
         with contextlib.suppress(Exception):
             await self._engine.shutdown(graceful=False)
-        while not self._events.empty():  # completions the scheduler loop never saw
-            self._handle(self._events.get_nowait())
+        while not self._events.empty():
+            self._events.get_nowait()
         self._ready.clear()
+        self._owners.clear()
+        errors: list[Exception] = []
         for run in self._active_runs():
-            run._cancel_leftovers()
-            self._maybe_finish(run)
+            try:
+                run._abort()
+            except Exception as exc:
+                errors.append(exc)
         self._active = 0
         self._idle.set()
+        if errors:
+            raise ExceptionGroup("orchestrator cleanup could not abort every run", errors)
+
+    async def _watch_engine(self) -> None:
+        """Turn an unexpected engine stop into a failure of this supervisor.
+        Once shutdown is requested it steps aside: a normal shutdown must not depend
+        on the monitor, and engine.shutdown() itself re-raises an engine failure."""
+        closed = asyncio.create_task(self._engine.wait_closed())
+        stopping = asyncio.create_task(self._stop_requested.wait())
+        try:
+            await asyncio.wait({closed, stopping}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            closed.cancel()
+            stopping.cancel()
+            await asyncio.gather(closed, stopping, return_exceptions=True)
+        if self._stop_requested.is_set():
+            return
+        if self._state is EngineState.RUNNING:
+            self._state = EngineState.CLOSING  # reject submit() from this moment
+        raise EngineStoppedError(
+            "engine stopped while the orchestrator was running"
+        ) from self._engine.failure
 
     # ---------- control-plane loops ----------
 
@@ -232,11 +276,17 @@ class Orchestrator:
 
     def _handle(self, event: TaskCompleted) -> None:
         """Synchronous: a completion is applied atomically, and every node it
-        releases is in the ready heap before the dispatcher runs again."""
+        releases is in the ready heap before the dispatcher runs again.
+
+        Idempotent: the owner entry is the proof that the task is still inside the
+        engine. A redelivered or unknown event finds none and changes nothing."""
+        run = self._runs.get(event.run_id)
+        if run is None or event.task_id not in run.tasks():
+            return
+        if self._owners.pop(run.task(event.task_id).id, None) is None:
+            return
         self._in_engine -= 1
         self._wake_dispatcher.set()
-        run = self._runs[event.run_id]
-        del self._owners[run.task(event.task_id).id]
         self._push_ready(run, run._node_finished(event.task_id))
         self._maybe_finish(run)
 
@@ -249,6 +299,9 @@ class Orchestrator:
             task = run.task(node)
             if task.status is not TaskStatus.PENDING:  # cancelled while it waited
                 continue
+            # Registered only now: a node that never reaches the engine (SKIPPED,
+            # cancelled while unready) never gets an entry to leak.
+            self._owners[task.id] = (run, node)
             self._in_engine += 1
             try:
                 await self._engine.submit(task)
@@ -256,6 +309,7 @@ class Orchestrator:
                 # The engine closed under us (internal failure). The task is still
                 # PENDING; the supervisor's cleanup cancels it.
                 self._in_engine -= 1
+                del self._owners[task.id]
                 raise
 
     def _push_ready(self, run: WorkflowRun, nodes: list[str]) -> None:

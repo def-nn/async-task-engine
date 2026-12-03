@@ -15,6 +15,12 @@ class ExecutionContext:
     Exposes only the results of the node's *direct, declared* dependencies. Not a
     global store: two runs of the same workflow never see each other's results, and
     a node cannot reach a task it did not declare (declare the dependency instead).
+
+    Read-only is shallow: the mapping cannot be changed, the result objects are the
+    dependencies' own objects, not copies (copying is costly and not always
+    possible). Nodes must not mutate the results they receive: two nodes with the
+    same parent share one object, and the outcome would depend on execution order.
+    Return a new value instead.
     """
 
     __slots__ = ("_results", "run_id", "task_id", "workflow_id")

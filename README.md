@@ -10,7 +10,7 @@ Stdlib-only async task engine.
 ```bash
 pip install pytest pytest-asyncio mypy ruff
 python main.py          # demo
-pytest -q               # 168 tests, < 1 s
+pytest -q               # 175 tests, < 1 s
 mypy && ruff check .    # strict typing, lint
 ```
 
@@ -163,7 +163,13 @@ Workers know nothing about DAGs: a workflow task is an ordinary `Task` to the en
 - **Results.** `ContextTask` operations receive an `ExecutionContext` with the results of
   their *direct, declared* dependencies only. Plain zero-argument `Task` operations keep
   working. The two kinds are distinguished by type, explicitly, not by inspecting the
-  function signature. There is no global results dictionary.
+  function signature. There is no global results dictionary. Read-only is *shallow*: the
+  mapping is immutable, the result objects are the dependencies' own (no `deepcopy`:
+  costly, not always possible). Nodes must not mutate results they receive; two
+  children of one parent share the object, and the outcome would depend on timing.
+- **Task ownership.** A run's tasks are frozen (`Task._freeze()`) when the run is
+  registered, not only when the engine accepts them: a node can stay `PENDING` for a long
+  time while the orchestrator already depends on its `id` and `priority`.
 - **Workflow status precedence:** explicit cancellation (immediate shutdown) →
   `CANCELLED`; else any `FAILED` task → `FAILED`; else any cancelled task (engine died) →
   `CANCELLED`; else `SUCCESS`. Per-task statuses keep the details.
@@ -174,8 +180,21 @@ Workers know nothing about DAGs: a workflow task is an ordinary `Task` to the en
   are terminal, then close the engine gracefully. Immediate: cancel every node the engine
   does not own yet, then the engine cancels queued and running tasks and reports them.
   A graceful shutdown can be escalated. The `CLOSED` invariant now covers runs too: every
-  task and every run is terminal, no internal asyncio task is left. A final sweep
-  establishes it on every exit path, crashes included.
+  task and every run is terminal, no internal asyncio task is left.
+- **Two supervisors, one fate.** The engine's supervisor is not in the orchestrator's
+  `TaskGroup`, so its death would not propagate. An `engine-monitor` task inside that group
+  waits for `engine.wait_closed()`; if the engine closes while no shutdown was requested,
+  it raises `EngineStoppedError` (cause: `engine.failure`) and the orchestrator closes
+  itself: rejects `submit()`, cancels its runs, `join()` raises, `shutdown()` re-raises.
+- **Failure-safe cleanup.** `_close_out()` never schedules: no `_handle()`, no `DagState`,
+  no propagation, any of which may be what crashed. It stops the engine, drops unapplied
+  completions and aborts each remaining run (`WorkflowRun._abort()`: cancel non-terminal
+  tasks, set the final status). `CLOSED` is set in a `finally` even if cleanup fails.
+  Completions reported during a *normal* immediate shutdown are still applied with the
+  regular logic before cleanup, so `SKIPPED` / `CANCELLED` stay precise.
+- **Idempotent completions.** An owner entry exists only while a task is inside the
+  engine (registered at dispatch, removed when its completion is applied). A redelivered
+  or unknown event finds no entry and changes nothing; `SKIPPED` nodes never get one.
 
 ### Known limitations
 

@@ -76,6 +76,8 @@ class TaskEngine:
         self._idle = asyncio.Event()
         self._idle.set()
         self._failed = False  # the supervisor exited with an error
+        self._failure: BaseException | None = None  # ... and this is why
+        self._closed = asyncio.Event()
         self._on_task_finished = on_task_finished
 
     # ---------- lifecycle ----------
@@ -144,6 +146,7 @@ class TaskEngine:
         """
         if self._state is EngineState.CREATED:
             self._state = EngineState.CLOSED
+            self._closed.set()
             return
         if self._supervisor is None:  # CLOSED without ever starting
             return
@@ -153,6 +156,11 @@ class TaskEngine:
             self._immediate.set()
         self._stop_requested.set()
         await asyncio.shield(self._supervisor)
+
+    async def wait_closed(self) -> None:
+        """Wait until the engine is CLOSED, for whatever reason, without requesting a
+        shutdown. Never raises the engine's failure: see `failure`."""
+        await self._closed.wait()
 
     async def __aenter__(self) -> Self:
         await self.start()
@@ -183,8 +191,9 @@ class TaskEngine:
                 # Graceful: every worker is idle in queue.get(), cancelling is safe.
                 # Immediate: running tasks -> CANCELLED inside execute().
                 self._cancel_workers()
-        except BaseException:
+        except BaseException as exc:
             self._failed = True  # internal failure (or the loop cancelled us)
+            self._failure = exc
             raise
         finally:
             # Every exit path, crashes included. The TaskGroup has exited, so no
@@ -193,6 +202,7 @@ class TaskEngine:
                 self._state = EngineState.CLOSING  # reject submit() during cleanup
             await self._close_out()
             self._state = EngineState.CLOSED
+            self._closed.set()
             self._workers_ready.set()  # never leave start() waiting
 
     async def _drain_gracefully(self) -> None:
@@ -252,6 +262,11 @@ class TaskEngine:
     @property
     def state(self) -> EngineState:
         return self._state
+
+    @property
+    def failure(self) -> BaseException | None:
+        """Why the engine stopped, if it stopped because of an internal failure."""
+        return self._failure
 
     @property
     def active_count(self) -> int:

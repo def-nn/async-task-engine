@@ -39,6 +39,7 @@ class Task[T]:
     _created_at: datetime = field(default_factory=_now, init=False, repr=False)
     _started_at: datetime | None = field(default=None, init=False, repr=False)
     _finished_at: datetime | None = field(default=None, init=False, repr=False)
+    _owned: bool = field(default=False, init=False, repr=False)  # see _freeze()
 
     def __post_init__(self) -> None:
         if not self.name:
@@ -56,9 +57,10 @@ class Task[T]:
         # Definition fields are frozen after submit(): the registry is keyed by `id`,
         # the queue entry has already copied `priority`, a worker may be running
         # `operation`. `_status` is absent only while __init__ is still running.
-        if name in _DEFINITION_FIELDS and getattr(self, "_status", None) not in (
-            None,
-            TaskStatus.PENDING,
+        # An owner can freeze them earlier, while the task is still PENDING (_freeze()).
+        if name in _DEFINITION_FIELDS and (
+            getattr(self, "_owned", False)
+            or getattr(self, "_status", None) not in (None, TaskStatus.PENDING)
         ):
             raise AttributeError(f"task {self.id!r}: {name!r} is frozen after submit")
         super().__setattr__(name, value)
@@ -111,6 +113,12 @@ class Task[T]:
         return f"Task(id={self.id!r}, name={self.name!r}, status={self._status.value})"
 
     # ---------- engine-only mutators ----------
+
+    def _freeze(self) -> None:
+        """Freeze the definition before submit(): the task already belongs to an owner
+        that indexes it (a WorkflowRun keeps its node PENDING until it is ready)."""
+        self._validate()
+        self._owned = True
 
     def _transition(self, target: TaskStatus) -> None:
         """The single place where status changes. Synchronous on purpose:
